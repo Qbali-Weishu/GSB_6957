@@ -7,14 +7,14 @@
 import argparse
 import csv
 import json
+import os
 import re
 import ssl
 import sys
-import time
 from datetime import datetime
 from http.client import HTTPSConnection, HTTPConnection
 from typing import Dict, List, Tuple, Any, Optional
-from urllib.parse import urlparse
+from urllib.parse import urlparse, urljoin
 
 
 class SecurityHeaderChecker:
@@ -25,6 +25,7 @@ class SecurityHeaderChecker:
             "risk_level": "high",
             "required": True,
             "validator": "validate_hsts",
+            "https_only": True,
         },
         "X-Frame-Options": {
             "name": "X-Frame-Options",
@@ -32,6 +33,7 @@ class SecurityHeaderChecker:
             "risk_level": "high",
             "required": True,
             "validator": "validate_x_frame_options",
+            "https_only": False,
         },
         "X-Content-Type-Options": {
             "name": "X-Content-Type-Options",
@@ -39,6 +41,7 @@ class SecurityHeaderChecker:
             "risk_level": "medium",
             "required": True,
             "validator": "validate_x_content_type_options",
+            "https_only": False,
         },
         "Content-Security-Policy": {
             "name": "CSP",
@@ -46,6 +49,7 @@ class SecurityHeaderChecker:
             "risk_level": "high",
             "required": True,
             "validator": "validate_csp",
+            "https_only": False,
         },
         "X-XSS-Protection": {
             "name": "X-XSS-Protection",
@@ -53,6 +57,7 @@ class SecurityHeaderChecker:
             "risk_level": "low",
             "required": False,
             "validator": "validate_x_xss_protection",
+            "https_only": False,
         },
         "Referrer-Policy": {
             "name": "Referrer-Policy",
@@ -60,6 +65,7 @@ class SecurityHeaderChecker:
             "risk_level": "low",
             "required": False,
             "validator": "validate_referrer_policy",
+            "https_only": False,
         },
         "Permissions-Policy": {
             "name": "Permissions-Policy",
@@ -67,6 +73,7 @@ class SecurityHeaderChecker:
             "risk_level": "low",
             "required": False,
             "validator": "validate_permissions_policy",
+            "https_only": False,
         },
     }
 
@@ -75,8 +82,13 @@ class SecurityHeaderChecker:
         "medium": "\033[93m",
         "low": "\033[94m",
         "info": "\033[92m",
+        "pass": "\033[92m",
+        "skip": "\033[90m",
         "reset": "\033[0m",
     }
+
+    REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
+    MAX_REDIRECTS = 5
 
     def __init__(self, timeout: int = 10):
         self.timeout = timeout
@@ -238,16 +250,15 @@ class SecurityHeaderChecker:
         
         return True, "配置合理"
 
-    def check_url(self, url: str) -> Dict[str, Any]:
-        result = {
-            "url": url,
-            "timestamp": datetime.now().isoformat(),
-            "headers": {},
-            "checks": [],
-            "summary": {"high": 0, "medium": 0, "low": 0, "info": 0},
-            "error": None,
-        }
+    def _make_request(self, url: str, redirect_count: int = 0) -> Dict[str, Any]:
+        if redirect_count >= self.MAX_REDIRECTS:
+            return {
+                "error": f"重定向次数超过限制 ({self.MAX_REDIRECTS}次)",
+                "redirect_chain": [],
+            }
 
+        redirect_chain = []
+        
         try:
             parsed = urlparse(url)
             if not parsed.scheme:
@@ -274,23 +285,106 @@ class SecurityHeaderChecker:
             response = conn.getresponse()
             
             headers = {k.lower(): v for k, v in response.getheaders()}
-            result["status_code"] = response.status
+            status_code = response.status
             
             conn.close()
 
-            for header_name, config in self.SECURITY_HEADERS.items():
-                header_key = header_name.lower()
-                check_result = {
-                    "header": header_name,
-                    "name": config["name"],
-                    "description": config["description"],
-                    "exists": False,
-                    "value": None,
-                    "valid": False,
-                    "message": "",
-                    "risk_level": config["risk_level"],
-                }
+            redirect_info = {
+                "url": url,
+                "status_code": status_code,
+                "scheme": parsed.scheme,
+            }
+            redirect_chain.append(redirect_info)
 
+            if status_code in self.REDIRECT_STATUS_CODES:
+                location = headers.get("location")
+                if location:
+                    new_url = urljoin(url, location)
+                    redirect_result = self._make_request(new_url, redirect_count + 1)
+                    redirect_chain.extend(redirect_result.get("redirect_chain", []))
+                    
+                    if redirect_result.get("error"):
+                        return {
+                            "error": redirect_result["error"],
+                            "redirect_chain": redirect_chain,
+                        }
+                    
+                    return {
+                        "url": new_url,
+                        "status_code": redirect_result["status_code"],
+                        "headers": redirect_result["headers"],
+                        "scheme": redirect_result["scheme"],
+                        "redirect_chain": redirect_chain,
+                    }
+
+            return {
+                "url": url,
+                "status_code": status_code,
+                "headers": headers,
+                "scheme": parsed.scheme,
+                "redirect_chain": redirect_chain,
+            }
+
+        except Exception as e:
+            return {
+                "error": str(e),
+                "redirect_chain": redirect_chain,
+            }
+
+    def check_url(self, url: str) -> Dict[str, Any]:
+        result = {
+            "original_url": url,
+            "url": url,
+            "timestamp": datetime.now().isoformat(),
+            "headers": {},
+            "checks": [],
+            "summary": {"high": 0, "medium": 0, "low": 0, "info": 0, "skip": 0, "pass": 0},
+            "error": None,
+            "status_code": None,
+            "scheme": None,
+            "redirect_chain": [],
+            "has_issues": False,
+        }
+
+        request_result = self._make_request(url)
+        
+        if request_result.get("error"):
+            result["error"] = request_result["error"]
+            result["redirect_chain"] = request_result.get("redirect_chain", [])
+            return result
+
+        result["url"] = request_result["url"]
+        result["status_code"] = request_result["status_code"]
+        result["scheme"] = request_result["scheme"]
+        result["headers"] = request_result["headers"]
+        result["redirect_chain"] = request_result.get("redirect_chain", [])
+
+        headers = request_result["headers"]
+        scheme = request_result["scheme"]
+        is_https = scheme == "https"
+
+        for header_name, config in self.SECURITY_HEADERS.items():
+            header_key = header_name.lower()
+            check_result = {
+                "header": header_name,
+                "name": config["name"],
+                "description": config["description"],
+                "exists": False,
+                "value": None,
+                "valid": False,
+                "message": "",
+                "risk_level": config["risk_level"],
+                "effective_risk": "skip",
+                "skipped": False,
+                "passed": False,
+            }
+
+            if config.get("https_only", False) and not is_https:
+                check_result["skipped"] = True
+                check_result["message"] = "HSTS仅对HTTPS有效，HTTP请求跳过检查"
+                check_result["effective_risk"] = "skip"
+                result["summary"]["skip"] += 1
+            else:
                 if header_key in headers:
                     check_result["exists"] = True
                     check_result["value"] = headers[header_key]
@@ -301,21 +395,27 @@ class SecurityHeaderChecker:
                     check_result["message"] = message
                     
                     if valid:
+                        check_result["passed"] = True
+                        check_result["effective_risk"] = "pass"
+                        result["summary"]["pass"] += 1
                         result["summary"]["info"] += 1
                     else:
+                        check_result["effective_risk"] = config["risk_level"]
                         result["summary"][config["risk_level"]] += 1
+                        result["has_issues"] = True
                 else:
                     check_result["message"] = "缺少该安全头"
                     if config["required"]:
+                        check_result["effective_risk"] = config["risk_level"]
                         result["summary"][config["risk_level"]] += 1
+                        result["has_issues"] = True
                     else:
+                        check_result["effective_risk"] = "low"
                         result["summary"]["low"] += 1
+                        result["has_issues"] = True
 
-                result["checks"].append(check_result)
-                result["headers"][header_name] = headers.get(header_key)
-
-        except Exception as e:
-            result["error"] = str(e)
+            result["checks"].append(check_result)
+            result["headers"][header_name] = headers.get(header_key)
 
         return result
 
@@ -340,8 +440,16 @@ class SecurityHeaderChecker:
             if result["error"]:
                 print(f"  错误: {result['error']}")
             else:
-                issues = sum(result["summary"].values()) - result["summary"]["info"]
-                if issues > 0:
+                if len(result.get("redirect_chain", [])) > 1:
+                    for idx, redirect in enumerate(result["redirect_chain"]):
+                        print(f"  重定向链 [{idx+1}]: {redirect['status_code']} {redirect['url']}")
+                
+                if result["has_issues"]:
+                    issues = (
+                        result["summary"]["high"] + 
+                        result["summary"]["medium"] + 
+                        result["summary"]["low"]
+                    )
                     print(f"  发现 {issues} 个问题")
                 else:
                     print("  无问题")
@@ -356,13 +464,29 @@ class SecurityHeaderChecker:
 
         for result in self.results:
             print("=" * 80)
-            print(f"URL: {result['url']}")
+            
+            if not result["has_issues"] and not result.get("error"):
+                header_color = self.RISK_COLORS["pass"]
+            else:
+                header_color = ""
+            
+            print(f"{header_color}URL: {result['url']}{self.RISK_COLORS['reset']}")
             print(f"时间: {result['timestamp']}")
+            
+            if result.get("status_code"):
+                print(f"状态码: {result['status_code']}")
+            
+            if len(result.get("redirect_chain", [])) > 1:
+                print("重定向链:")
+                for idx, redirect in enumerate(result["redirect_chain"]):
+                    print(f"  [{idx+1}] {redirect['status_code']} -> {redirect['url']}")
             
             if result.get("error"):
                 print(f"\n错误: {result['error']}")
                 print("=" * 80)
                 continue
+
+            use_normal_color = not result["has_issues"]
 
             print("\n安全头检查结果:")
             print("-" * 80)
@@ -370,19 +494,46 @@ class SecurityHeaderChecker:
             print("-" * 80)
 
             for check in result["checks"]:
-                status = "✓" if (check["exists"] and check["valid"]) else ("⚠" if check["exists"] else "✗")
-                risk = check["risk_level"].upper()
-                
-                color = self.RISK_COLORS.get(check["risk_level"], self.RISK_COLORS["info"])
-                if check["exists"] and check["valid"]:
-                    color = self.RISK_COLORS["info"]
+                if check["skipped"]:
+                    status = "○"
+                    risk = "跳过"
+                    color = self.RISK_COLORS["skip"]
+                elif check["passed"]:
+                    status = "✓"
+                    risk = "通过"
+                    color = self.RISK_COLORS["pass"]
+                elif check["exists"] and not check["valid"]:
+                    status = "⚠"
+                    risk = check["effective_risk"].upper()
+                    color = self.RISK_COLORS.get(check["effective_risk"], self.RISK_COLORS["info"])
+                else:
+                    status = "✗"
+                    risk = check["effective_risk"].upper()
+                    color = self.RISK_COLORS.get(check["effective_risk"], self.RISK_COLORS["info"])
+
+                if use_normal_color:
+                    color = self.RISK_COLORS["pass"]
                 
                 print(f"{color}{check['header']:<30} {status:<10} {risk:<8} {check['message']}{self.RISK_COLORS['reset']}")
 
             print("-" * 80)
-            total_issues = sum(result["summary"].values()) - result["summary"]["info"]
-            print(f"摘要: {total_issues} 个问题需要注意")
+            total_issues = (
+                result["summary"]["high"] + 
+                result["summary"]["medium"] + 
+                result["summary"]["low"]
+            )
+            
+            if total_issues > 0:
+                issues_color = self.RISK_COLORS["high"] if result["summary"]["high"] > 0 else (
+                    self.RISK_COLORS["medium"] if result["summary"]["medium"] > 0 else self.RISK_COLORS["low"]
+                )
+                print(f"{issues_color}摘要: {total_issues} 个问题需要注意{self.RISK_COLORS['reset']}")
+            else:
+                print(f"{self.RISK_COLORS['pass']}摘要: 所有检查通过{self.RISK_COLORS['reset']}")
+            
             print(f"  高危: {result['summary']['high']}, 中危: {result['summary']['medium']}, 低危: {result['summary']['low']}")
+            if result["summary"]["skip"] > 0:
+                print(f"  跳过: {result['summary']['skip']}, 通过: {result['summary']['pass']}")
             print("=" * 80)
             print()
 
@@ -400,8 +551,13 @@ class SecurityHeaderChecker:
                 writer.writerow([])
                 
                 for result in self.results:
-                    writer.writerow(["URL", result["url"]])
+                    writer.writerow(["原始URL", result["original_url"]])
+                    writer.writerow(["最终URL", result["url"]])
                     writer.writerow(["检查时间", result["timestamp"]])
+                    if result.get("status_code"):
+                        writer.writerow(["状态码", result["status_code"]])
+                    if len(result.get("redirect_chain", [])) > 1:
+                        writer.writerow(["重定向次数", len(result["redirect_chain"]) - 1])
                     
                     if result.get("error"):
                         writer.writerow(["错误", result["error"]])
@@ -409,16 +565,27 @@ class SecurityHeaderChecker:
                         continue
                     
                     writer.writerow([])
-                    writer.writerow(["安全头", "名称", "是否存在", "值", "是否有效", "风险等级", "说明"])
+                    writer.writerow(["安全头", "名称", "是否存在", "值", "是否有效", "实际风险", "状态", "说明"])
                     
                     for check in result["checks"]:
+                        if check["skipped"]:
+                            status = "跳过"
+                            actual_risk = "跳过"
+                        elif check["passed"]:
+                            status = "通过"
+                            actual_risk = "通过"
+                        else:
+                            status = "失败" if not check["valid"] else "通过"
+                            actual_risk = check["effective_risk"]
+                        
                         writer.writerow([
                             check["header"],
                             check["name"],
                             "是" if check["exists"] else "否",
                             check["value"] or "",
                             "是" if check["valid"] else "否",
-                            check["risk_level"],
+                            actual_risk,
+                            status,
                             check["message"],
                         ])
                     
@@ -427,7 +594,8 @@ class SecurityHeaderChecker:
                     writer.writerow(["高危", result["summary"]["high"]])
                     writer.writerow(["中危", result["summary"]["medium"]])
                     writer.writerow(["低危", result["summary"]["low"]])
-                    writer.writerow(["通过", result["summary"]["info"]])
+                    writer.writerow(["跳过", result["summary"]["skip"]])
+                    writer.writerow(["通过", result["summary"]["pass"]])
                     writer.writerow([])
 
             print(f"CSV报告已导出到: {output_path}")
@@ -454,6 +622,20 @@ class SecurityHeaderChecker:
             print(f"导出JSON报告失败: {e}")
 
 
+def detect_output_format(output_path: str) -> Optional[str]:
+    if not output_path:
+        return None
+    
+    ext = os.path.splitext(output_path)[1].lower()
+    
+    if ext == ".csv":
+        return "csv"
+    elif ext == ".json":
+        return "json"
+    
+    return None
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="安全响应头检查工具 - 检查Web应用的CSP、HSTS、X-Frame-Options等安全响应头配置",
@@ -463,7 +645,7 @@ def main():
   python security_header_checker.py -f urls.txt
   python security_header_checker.py -f urls.txt -t 15
   python security_header_checker.py -f urls.txt -o report.csv
-  python security_header_checker.py -f urls.txt -o report.json --format json
+  python security_header_checker.py -f urls.txt -o report.json
         """,
     )
 
@@ -482,14 +664,13 @@ def main():
 
     parser.add_argument(
         "-o", "--output",
-        help="输出报告文件路径（支持.csv和.json格式）",
+        help="输出报告文件路径（支持.csv和.json格式，根据扩展名自动识别）",
     )
 
     parser.add_argument(
         "--format",
         choices=["csv", "json"],
-        default="csv",
-        help="输出报告格式，默认csv",
+        help="输出报告格式（如果指定-o参数，优先根据扩展名自动识别）",
     )
 
     parser.add_argument(
@@ -500,6 +681,24 @@ def main():
 
     args = parser.parse_args()
 
+    output_format = args.format
+    format_conflict = False
+
+    if args.output:
+        detected_format = detect_output_format(args.output)
+        
+        if detected_format and args.format and detected_format != args.format:
+            format_conflict = True
+            print(f"警告: 输出文件扩展名(.{os.path.splitext(args.output)[1]})与指定格式(--format {args.format})冲突")
+            print(f"将使用文件扩展名指定的格式: {detected_format}")
+            output_format = detected_format
+        elif detected_format and not args.format:
+            output_format = detected_format
+        elif not detected_format and not args.format:
+            output_format = "csv"
+    else:
+        output_format = args.format or "csv"
+
     print("=" * 80)
     print("安全响应头检查工具")
     print("=" * 80)
@@ -507,7 +706,9 @@ def main():
     print(f"超时时间: {args.timeout}秒")
     if args.output:
         print(f"输出文件: {args.output}")
-        print(f"输出格式: {args.format}")
+        print(f"输出格式: {output_format}")
+        if format_conflict:
+            print("(注: 根据文件扩展名自动调整格式)")
     print()
 
     checker = SecurityHeaderChecker(timeout=args.timeout)
@@ -517,7 +718,7 @@ def main():
         checker.print_console_report()
 
     if args.output:
-        if args.format == "csv":
+        if output_format == "csv":
             checker.export_csv_report(args.output)
         else:
             checker.export_json_report(args.output)
