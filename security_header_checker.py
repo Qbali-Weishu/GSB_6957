@@ -90,8 +90,9 @@ class SecurityHeaderChecker:
     REDIRECT_STATUS_CODES = {301, 302, 303, 307, 308}
     MAX_REDIRECTS = 5
 
-    def __init__(self, timeout: int = 10):
+    def __init__(self, timeout: int = 10, verify_ssl: bool = True):
         self.timeout = timeout
+        self.verify_ssl = verify_ssl
         self.results: List[Dict[str, Any]] = []
 
     def validate_hsts(self, value: str) -> Tuple[bool, str]:
@@ -250,6 +251,12 @@ class SecurityHeaderChecker:
         
         return True, "配置合理"
 
+    def _get_ssl_context(self) -> Optional[ssl.SSLContext]:
+        if self.verify_ssl:
+            return ssl.create_default_context()
+        else:
+            return ssl._create_unverified_context()
+
     def _make_request(self, url: str, redirect_count: int = 0) -> Dict[str, Any]:
         if redirect_count >= self.MAX_REDIRECTS:
             return {
@@ -276,7 +283,7 @@ class SecurityHeaderChecker:
                     host,
                     port,
                     timeout=self.timeout,
-                    context=ssl._create_unverified_context()
+                    context=self._get_ssl_context()
                 )
             else:
                 conn = HTTPConnection(host, port, timeout=self.timeout)
@@ -310,7 +317,7 @@ class SecurityHeaderChecker:
                         }
                     
                     return {
-                        "url": new_url,
+                        "url": redirect_result["url"],
                         "status_code": redirect_result["status_code"],
                         "headers": redirect_result["headers"],
                         "scheme": redirect_result["scheme"],
@@ -325,6 +332,11 @@ class SecurityHeaderChecker:
                 "redirect_chain": redirect_chain,
             }
 
+        except ssl.SSLError as e:
+            return {
+                "error": f"SSL证书验证失败: {str(e)} (使用 --no-verify 参数可跳过证书验证)",
+                "redirect_chain": redirect_chain,
+            }
         except Exception as e:
             return {
                 "error": str(e),
@@ -452,7 +464,10 @@ class SecurityHeaderChecker:
                     )
                     print(f"  发现 {issues} 个问题")
                 else:
-                    print("  无问题")
+                    if result["summary"]["skip"] > 0:
+                        print(f"  无问题（跳过 {result['summary']['skip']} 项检查）")
+                    else:
+                        print("  无问题")
             print()
 
         return self.results
@@ -465,12 +480,17 @@ class SecurityHeaderChecker:
         for result in self.results:
             print("=" * 80)
             
-            if not result["has_issues"] and not result.get("error"):
+            all_clear = not result["has_issues"] and result["summary"]["skip"] == 0
+            partially_clear = not result["has_issues"] and result["summary"]["skip"] > 0
+            
+            if all_clear:
                 header_color = self.RISK_COLORS["pass"]
             else:
                 header_color = ""
             
             print(f"{header_color}URL: {result['url']}{self.RISK_COLORS['reset']}")
+            if result["original_url"] != result["url"]:
+                print(f"原始URL: {result['original_url']}")
             print(f"时间: {result['timestamp']}")
             
             if result.get("status_code"):
@@ -511,7 +531,7 @@ class SecurityHeaderChecker:
                     risk = check["effective_risk"].upper()
                     color = self.RISK_COLORS.get(check["effective_risk"], self.RISK_COLORS["info"])
 
-                if use_normal_color:
+                if use_normal_color and not check["skipped"]:
                     color = self.RISK_COLORS["pass"]
                 
                 print(f"{color}{check['header']:<30} {status:<10} {risk:<8} {check['message']}{self.RISK_COLORS['reset']}")
@@ -529,11 +549,16 @@ class SecurityHeaderChecker:
                 )
                 print(f"{issues_color}摘要: {total_issues} 个问题需要注意{self.RISK_COLORS['reset']}")
             else:
-                print(f"{self.RISK_COLORS['pass']}摘要: 所有检查通过{self.RISK_COLORS['reset']}")
+                if result["summary"]["skip"] > 0:
+                    print(f"{self.RISK_COLORS['pass']}摘要: 有效检查通过，跳过 {result['summary']['skip']} 项检查{self.RISK_COLORS['reset']}")
+                else:
+                    print(f"{self.RISK_COLORS['pass']}摘要: 所有检查通过{self.RISK_COLORS['reset']}")
             
             print(f"  高危: {result['summary']['high']}, 中危: {result['summary']['medium']}, 低危: {result['summary']['low']}")
             if result["summary"]["skip"] > 0:
                 print(f"  跳过: {result['summary']['skip']}, 通过: {result['summary']['pass']}")
+            else:
+                print(f"  通过: {result['summary']['pass']}")
             print("=" * 80)
             print()
 
@@ -646,6 +671,7 @@ def main():
   python security_header_checker.py -f urls.txt -t 15
   python security_header_checker.py -f urls.txt -o report.csv
   python security_header_checker.py -f urls.txt -o report.json
+  python security_header_checker.py -f urls.txt --no-verify
         """,
     )
 
@@ -674,6 +700,12 @@ def main():
     )
 
     parser.add_argument(
+        "--no-verify",
+        action="store_true",
+        help="跳过SSL证书验证（默认会验证证书）",
+    )
+
+    parser.add_argument(
         "--no-console",
         action="store_true",
         help="不在控制台打印报告",
@@ -682,16 +714,14 @@ def main():
     args = parser.parse_args()
 
     output_format = args.format
-    format_conflict = False
 
     if args.output:
         detected_format = detect_output_format(args.output)
         
         if detected_format and args.format and detected_format != args.format:
-            format_conflict = True
-            print(f"警告: 输出文件扩展名(.{os.path.splitext(args.output)[1]})与指定格式(--format {args.format})冲突")
-            print(f"将使用文件扩展名指定的格式: {detected_format}")
-            output_format = detected_format
+            print(f"错误: 输出文件扩展名(.{os.path.splitext(args.output)[1]})与指定格式(--format {args.format})冲突")
+            print("请修改输出文件扩展名或移除--format参数")
+            sys.exit(1)
         elif detected_format and not args.format:
             output_format = detected_format
         elif not detected_format and not args.format:
@@ -704,14 +734,13 @@ def main():
     print("=" * 80)
     print(f"URL文件: {args.file}")
     print(f"超时时间: {args.timeout}秒")
+    print(f"SSL证书验证: {'跳过' if args.no_verify else '开启'}")
     if args.output:
         print(f"输出文件: {args.output}")
         print(f"输出格式: {output_format}")
-        if format_conflict:
-            print("(注: 根据文件扩展名自动调整格式)")
     print()
 
-    checker = SecurityHeaderChecker(timeout=args.timeout)
+    checker = SecurityHeaderChecker(timeout=args.timeout, verify_ssl=not args.no_verify)
     checker.check_urls_from_file(args.file)
 
     if not args.no_console:
